@@ -1,0 +1,195 @@
+name: The World - LichtFeld Windows build
+
+# Builds the LichtFeld Studio release this branch was cut from (v0.5.4.3) for Windows + CUDA 12.8
+# and keeps the zip as a downloadable workflow artifact for 7 days. Steps are copied from the
+# project's own nightly workflow; only the publishing (private R2) part is replaced.
+
+on:
+  push:
+    branches: [ theworld-build ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}\..\vcpkg
+      VCPKG_DOWNLOADS: ${{ github.workspace }}\..\vcpkg-downloads
+      VCPKG_BUILD_TYPE: release
+      CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.8"
+      BUILD_DIR: b
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Install CUDA 12.8
+        run: |
+          cd ..
+          Invoke-WebRequest https://developer.download.nvidia.com/compute/cuda/12.8.0/local_installers/cuda_12.8.0_571.96_windows.exe -OutFile cuda.exe -Verbose
+          Start-Process -FilePath .\cuda.exe -ArgumentList "-y -s -accepteula -toolkit -override -noDisplayDriver" -Wait
+
+      - name: Set CUDA environment
+        run: |
+          echo "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          echo "CUDA_PATH_V12_8=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          echo "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          echo "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\libnvvp" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Normalize vcpkg path
+        run: |
+          "VCPKG_ROOT=$([System.IO.Path]::GetFullPath($env:VCPKG_ROOT))" >> $env:GITHUB_ENV
+          "VCPKG_DOWNLOADS=$([System.IO.Path]::GetFullPath($env:VCPKG_DOWNLOADS))" >> $env:GITHUB_ENV
+
+      - name: Cache vcpkg tool
+        id: cache-vcpkg-tool
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.VCPKG_ROOT }}
+          # The vcpkg checkout must contain every pinned port version, so the key moves
+          # with the pins. No restore-keys: an older clone restored under a new key
+          # would make the clone below fail on the existing directory.
+          key: vcpkg-tool-${{ runner.os }}-2026-10-22
+
+      - name: Setup vcpkg
+        if: steps.cache-vcpkg-tool.outputs.cache-hit != 'true'
+        run: |
+          cd ..
+          git clone https://github.com/microsoft/vcpkg.git
+          .\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+
+      - name: Cache vcpkg_installed
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.BUILD_DIR }}/vcpkg_installed
+          key: vcpkg-installed-${{ runner.os }}-prebuilt-ort-v1-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', '.github/overlays/**') }}
+          restore-keys: vcpkg-installed-${{ runner.os }}-prebuilt-ort-v1-
+
+      # The Visual Studio prompt points the build at its bundled vcpkg, which keeps its downloads
+      # outside VCPKG_ROOT; VCPKG_DOWNLOADS pins them to one folder. The patches that ports fetch
+      # from GitHub's commit endpoint are kept in the repository, because that endpoint can answer
+      # 503 for hours.
+      - name: Seed vcpkg downloads
+        run: |
+          New-Item -ItemType Directory -Force $env:VCPKG_DOWNLOADS | Out-Null
+          Copy-Item .github/vcpkg-downloads/*.patch $env:VCPKG_DOWNLOADS -Force
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $buildDir = $env:BUILD_DIR
+          $cmakeArgs = "-B $buildDir -S . -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_PORTABLE=ON -DBUILD_PYTHON_STUBS=OFF"
+          $retryablePatterns = @(
+            'status code 5\d\d',
+            'timed out',
+            'timeout',
+            'connection reset',
+            'failed to connect',
+            'temporarily unavailable',
+            'tls',
+            'ssl'
+          )
+
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            Write-Host "Configure attempt $attempt/3"
+            cmd /c "call `"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat`" && cmake $cmakeArgs"
+
+            if ($LASTEXITCODE -eq 0) {
+              exit 0
+            }
+
+            $shouldRetry = $false
+            $manifestLog = Join-Path $buildDir 'vcpkg-manifest-install.log'
+            if (Test-Path $manifestLog) {
+              foreach ($pattern in $retryablePatterns) {
+                if (Select-String -Path $manifestLog -Pattern $pattern -Quiet) {
+                  $shouldRetry = $true
+                  break
+                }
+              }
+            }
+
+            if (-not $shouldRetry -or $attempt -eq 3) {
+              exit $LASTEXITCODE
+            }
+
+            Write-Warning "Retryable configure failure detected, cleaning build tree before retry."
+            if (Test-Path $buildDir) {
+              Remove-Item -Recurse -Force $buildDir
+            }
+            Start-Sleep -Seconds (15 * $attempt)
+          }
+
+      - name: Generate shader headers for preflight
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          set PATH=%CD%\%BUILD_DIR%\vcpkg_installed\x64-windows\bin;%PATH%
+          cmake --build %BUILD_DIR% --target lfs_shader_headers --config Release -j 4
+
+      - name: Build
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          cmake --build %BUILD_DIR% -j %NUMBER_OF_PROCESSORS%
+
+      - name: Dump failure diagnostics
+        if: failure()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $buildDir = $env:BUILD_DIR
+          $paths = @(
+            "$buildDir\vcpkg-manifest-install.log",
+            "$buildDir\vcpkg_installed\vcpkg\issue_body.md",
+            "$buildDir\CMakeFiles\CMakeConfigureLog.yaml",
+            "$buildDir\CMakeFiles\CMakeError.log",
+            "$buildDir\CMakeFiles\CMakeOutput.log",
+            "$buildDir\CMakeCache.txt"
+          )
+
+          foreach ($path in $paths) {
+            if (Test-Path $path) {
+              Write-Host "::group::$path"
+              Get-Content $path -Tail 400
+              Write-Host "::endgroup::"
+            }
+          }
+
+      # Failure-only; small log payload with short retention stays well under the
+      # GitHub Actions artifact quota.
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-nightly-diagnostics-${{ github.run_number }}
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            ${{ env.BUILD_DIR }}/CMakeCache.txt
+            ${{ env.BUILD_DIR }}/CMakeFiles/CMakeConfigureLog.yaml
+            ${{ env.BUILD_DIR }}/CMakeFiles/CMakeError.log
+            ${{ env.BUILD_DIR }}/CMakeFiles/CMakeOutput.log
+            ${{ env.BUILD_DIR }}/vcpkg-manifest-install.log
+            ${{ env.BUILD_DIR }}/vcpkg_installed/vcpkg/issue_body.md
+            ${{ env.BUILD_DIR }}/vcpkg_installed/vcpkg/blds/**/*.log
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake --install $env:BUILD_DIR --prefix dist
+          Compress-Archive -Path dist\* -DestinationPath LichtFeld-Studio-windows-v0.5.4.3.zip
+          Get-Item LichtFeld-Studio-windows-v0.5.4.3.zip | Format-List Name, Length
+
+      - name: Upload zip
+        uses: actions/upload-artifact@v7
+        with:
+          name: LichtFeld-Studio-windows-v0.5.4.3
+          path: LichtFeld-Studio-windows-v0.5.4.3.zip
+          retention-days: 7
+          compression-level: 0
